@@ -1,31 +1,35 @@
 # RaftKV
 
-A replicated, fault-tolerant key-value store built on the [Raft](https://raft.github.io/raft.pdf)
-consensus algorithm. A cluster of 3–5 nodes behaves as one linearizable KV store
-and keeps serving as long as a majority is alive, even when individual nodes
-crash, restart, or lose network connectivity.
+**A replicated, fault-tolerant key-value store built from scratch on the
+[Raft](https://raft.github.io/raft.pdf) consensus algorithm.** A cluster of 3 to 5 nodes behaves as one
+linearizable key-value store, and it keeps serving requests as long as a majority of nodes is alive,
+even when individual nodes crash, restart or lose their network connection.
 
-Written in C++20. Networking is TCP with a hand-rolled length-prefixed
-binary protocol
+**Stack:** C++20 · TCP with a custom binary protocol · CMake · GoogleTest · ASan, UBSan and TSan
 
-## What it does
+## Highlights
 
-- **Leader election** with randomized timeouts and PreVote (a partitioned node
-  cannot disrupt a healthy leader when it rejoins).
-- **Log replication** with `AppendEntries`, fast conflict backup, and
-  majority-commit that respects the current-term safety rule (Raft §5.4.2 /
-  "Figure 8").
-- **Durability**: `currentTerm`, `votedFor`, and every log entry are written to
-  a write-ahead log and `fsync`'d before anything is acknowledged. A torn
-  trailing record from a crash mid-write is detected by CRC and truncated on
-  replay.
-- **Linearizable client API**: clients discover the leader (followers redirect),
-  retry across elections with capped exponential backoff + jitter, and every
-  write carries a `(client_id, seq)` so a retried write is applied **exactly
-  once**. Reads use ReadIndex — the leader confirms it still holds a quorum via
-  a round-tagged heartbeat before serving, so a partitioned ex-leader cannot
-  return stale data.
+| | |
+| --- | --- |
+| Leader failover (25 `kill -9` trials) | **median 520 ms**, worst 601 ms |
+| Durability (50 kill-and-recover cycles) | **zero committed writes lost** |
+| Throughput (5 nodes, 200 clients, `fsync` on every commit) | ~1,900 writes/sec, ~1,760 linearizable reads/sec |
+| Network partition (2 of 5 nodes cut off) | majority throughput unaffected, minority refuses writes |
+| Randomised model checker | 500 seeds × {3, 5} nodes × 2,000 steps, with every safety invariant checked after each step |
 
+## Features
+
+- **Leader election** with randomised timeouts and **PreVote**, so a node that was partitioned can't
+  disrupt a healthy leader when it rejoins.
+- **Log replication** with fast conflict backup, and commit rules that respect Raft's current-term
+  safety rule (§5.4.2, "Figure 8").
+- **Durability**: the term, the vote and every log entry go to a write-ahead log and are `fsync`'d
+  before anything is acknowledged. If a crash leaves a half-written record at the end of the log, a
+  CRC check detects it and it's truncated on replay.
+- **Exactly-once writes**: clients find the leader, retry across elections with exponential backoff and
+  jitter, and tag every write with `(client_id, seq)`, so a retried write is applied only once.
+- **Linearizable reads with ReadIndex**: before serving a read, the leader confirms it still has a
+  quorum, so a leader that has been partitioned off can never return stale data.
 
 ## Architecture
 
@@ -42,104 +46,57 @@ binary protocol
                                      │            messages to send,
                                      │            committed entries to apply }
                                      ▼
-            RaftNode driver: 1 raft thread owns the core under a mutex,
-            persists (WAL + fsync) → sends (TcpTransport) → applies (KvTable),
-            then advance(). Client calls take the same mutex.
+            RaftNode driver: persist (WAL + fsync) → send (TCP) → apply (KV table) → advance()
 ```
 
-`RaftCore` reads no clock and touches no socket — all timing non-determinism
-enters as a seed. That makes the consensus logic fully deterministic and lets
-the whole cluster run in one process over an in-memory network for testing.
-`TcpTransport` (real deployment) and `InProcTransport` (threaded tests) are
-interchangeable behind one `Transport` interface.
-
-## Build
-
-```bash
-cmake --preset debug      # or: asan / ubsan / tsan / release
-cmake --build build/debug -j
-```
-
-Presets differ only in sanitizers / optimization. `release` is
-`RelWithDebInfo`.
-
-## Run a cluster
-
-```bash
-# start 5 node processes (distinct ports + data dirs), print client endpoints
-scripts/run_cluster.sh          # Ctrl-C to stop
-
-# from another shell:
-build/debug/raftkv-cli --endpoints=1@127.0.0.1:9002,2@127.0.0.1:9004,3@127.0.0.1:9006,4@127.0.0.1:9008,5@127.0.0.1:9010 put foo bar
-build/debug/raftkv-cli --endpoints=... get foo
-build/debug/raftkv-cli --endpoints=... bench 1000
-```
-
-A node speaks two protocols: the binary Raft protocol between peers, and a
-line protocol on `listen_port + 1` for clients
-(`STATUS`, `PUT k v [cid seq]`, `GET k`, `DEL k [cid seq]`, `NETBLOCK <id>`,
-`NETUNBLOCK <id>`).
-
-`raftkv-store` is a standalone single-node version of just the durable store
-(the Phase 1 building block).
+`RaftCore` never reads a clock or touches a socket, and all timing randomness comes in through a seed.
+That makes the consensus logic fully deterministic, so an entire cluster can run in one process over a
+simulated network for testing. The real TCP transport and the in-process test transport sit behind the
+same `Transport` interface.
 
 ## Testing
 
+Correctness is checked at several levels:
+
+- **Deterministic simulation**: `RaftCore` runs over a thread-free simulated cluster that can partition,
+  drop and reorder messages using a seeded random-number generator, with no timing flakiness.
+- **Randomised model checker** (`raftkv-fuzz`): random sequences of crashes, restarts, partitions,
+  heals and proposals, checked against a `std::map` oracle. Five Raft safety invariants (election
+  safety, log matching, state-machine safety, commit durability and commit bounds) are verified after
+  every step, and a failing seed prints a schedule that can be replayed.
+- **Threaded tests** run real nodes under ThreadSanitizer.
+- **Process-level chaos scripts** start real node processes and `kill -9` them under load, then check
+  that every acknowledged write survived.
+- A **linearizability checker** validates client histories recorded during fault-injection runs.
+
+Every test passes under the debug, ASan, UBSan and TSan builds.
+
+## Build and run
+
 ```bash
-ctest --test-dir build/debug --output-on-failure        # unit + integration
-ctest --test-dir build/tsan  -L "phase2|phase3|phase4"  # threaded paths under TSan
-build/debug/raftkv-fuzz --seeds=500 --steps=2000        # randomized model checker
-scripts/check_all.sh 5                                  # full gate: all sanitizers + fuzz + process scripts
+cmake --preset debug && cmake --build build/debug -j   # presets: debug, asan, ubsan, tsan, release
+
+scripts/run_cluster.sh                     # start a 5-node cluster
+EP=1@127.0.0.1:9002,2@127.0.0.1:9004,3@127.0.0.1:9006,4@127.0.0.1:9008,5@127.0.0.1:9010
+build/debug/raftkv-cli --endpoints=$EP put foo bar
+build/debug/raftkv-cli --endpoints=$EP get foo
+
+ctest --test-dir build/debug --output-on-failure
+build/debug/raftkv-fuzz --seeds=500 --steps=2000
+scripts/check_all.sh 5                     # every sanitizer build, the fuzzer and the chaos scripts
 ```
 
-- **Deterministic tests** drive `RaftCore` directly over a thread-free
-  `SimCluster` that can partition / drop / reorder messages with a seeded RNG —
-  zero timing flakiness.
-- **`raftkv-fuzz`** runs random schedules of tick / deliver-k / crash / restart /
-  partition / heal / propose against a `std::map` oracle and checks five safety
-  invariants (election safety, log matching, state-machine safety, commit
-  durability, commit bounds) plus KV agreement on the committed prefix **after
-  every step**. A failing seed prints a replayable schedule.
-- **Threaded tests** run real `RaftNode` instances over `InProcTransport` so the
-  TSan build exercises the actual driver.
-- **Process-level scripts** (`scripts/p1..p4`, `p3_durability`) launch real node
-  processes and `kill -9` them under load, verifying every acknowledged write
-  survives.
-- A brute-force **linearizability checker** (`tests/lin/`) validates recorded
-  client histories from fault-injected runs.
+`bench/run_all.sh` regenerates every benchmark. Methodology and full tables are in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-The last verified gate: all tests green under `debug` / `asan` / `ubsan` /
-`tsan`; fuzz clean at 500 seeds × {3,5} nodes × 2000 steps; all process
-scripts pass with zero committed write loss.
-
-## Benchmarks
-
-`bench/run_all.sh` regenerates every number into `docs/RESULTS/`. See
-[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for methodology and full tables.
-Representative run (5 node processes on one 8-core machine, `F_FULLFSYNC` per
-commit, 300 ms election timeout):
-
-| metric | result |
-|---|---|
-| write throughput @ 200 clients | ~1,900 ops/sec, P50 103 ms, P99 162 ms |
-| read throughput @ 200 clients (ReadIndex) | ~1,760 ops/sec |
-| leader-failure recovery (25 `kill -9` trials) | median 520 ms, P95 577 ms, worst 601 ms |
-| minority (2/5) partition | majority throughput unaffected; minority refuses writes |
-| durability: 50 kill-and-recover cycles | zero committed write loss |
-
-## Repository layout
+## Layout
 
 ```
-src/
-  common/     codec, crc32c, wire protocol, config, logging
-  storage/    WAL, log store, KV table, session cache
-  raft/       raft_core (the FSM), types, safety invariants
-  transport/  Transport interface, TCP, in-process
-  node/       RaftNode threaded driver
-  client/     RaftKvClient
-  server/     raftkv-node, raftkv-store, raftkv-cli entry points
-bench/        loadgen, report.py, chaos scripts, run_all.sh
-tests/        unit/ integration/ fuzz/ lin/ + harnesses
-scripts/      run_cluster.sh, p1..p4 gates, check_all.sh
-docs/         BENCHMARKS.md, RESULTS/
+src/raft/       RaftCore state machine and safety invariants
+src/storage/    write-ahead log, log store, KV table, client session cache
+src/transport/  Transport interface, TCP and in-process implementations
+src/node/       threaded RaftNode driver
+src/client/     client with leader discovery and retries
+tests/          unit, integration, fuzz and linearizability tests
+bench/          load generator and chaos scripts
 ```

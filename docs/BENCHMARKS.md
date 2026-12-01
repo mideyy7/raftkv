@@ -1,4 +1,4 @@
-# RaftKV — Benchmarks & Chaos Testing (Phase 5)
+# RaftKV — Benchmarks & Chaos Testing
 
 All numbers below were produced by `bench/run_all.sh`, with the 5 nodes running
 as **5 separate OS processes**, each with its own data directory and TCP ports.
